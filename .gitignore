@@ -1,0 +1,6 @@
+# Track only these four root files
+/*
+!/.gitignore
+!/LICENSE
+!/Makefile
+!/README.md
