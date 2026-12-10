@@ -71,12 +71,14 @@ serve:
 		--linear-state-dtype fp32 \
 		--ple-placement host \
 		--memory-headroom 512MiB \
+		--host-cache-capacity 2GiB \
 		--prefill-chunk 4096 \
 		--cuda-graph \
 		--spec dflash2 --draft-tokens 7 --proposal-head full \
 		--preserve-thinking \
 		--vision \
-		--vision-memory-budget 1GiB
+		--vision-memory-budget 1GiB \
+		--media-cache-capacity 0
 
 stop:
 	@if docker ps --all --format '{{.Names}}' | grep -qx '$(CONTAINER)'; then \

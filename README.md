@@ -10,8 +10,22 @@ Everything runs in Docker, so you are not installing a compiler or CUDA on your 
 
 ## Speed
 
-Not measured yet. I have not benchmarked this model on this setup, so there are no numbers here
-rather than guessed ones.
+Around **105 tokens/sec** when it generates, and I saw no clear slowdown as the conversation
+grew to about 58K tokens. Reading your prompt and answering follow-ups is quick too:
+
+| What | Result |
+|---|---|
+| Generating, per request (14 requests) | 79–118 tok/s, median ~106 |
+| Reading a fresh ~9K-token prompt | ~4,200 tok/s, first token after 2.4 s |
+| Follow-up turns (68–99.8% of the prompt already cached) | first token after 0.1–0.6 s |
+| Draft tokens accepted by speculative decoding | ~31% (23–45% per request) |
+
+This is one real session, not a benchmark. I ran [pi](https://pi.dev) as a coding agent
+against `make serve` on my RTX 5090 in December 2026: 14 requests, one at a time, thinking on
+(`xhigh`), 13 tools, prompts growing from 9K to 58K tokens, with the `Makefile` settings as they
+are in this repo. The numbers come from the server's own `req#N done` log lines (`make serve`
+keeps them in `logs/serve.log`, which is not part of this repository). Parallel requests, other
+tasks and other prompts will give different numbers.
 
 ## What you need
 
@@ -27,10 +41,11 @@ rather than guessed ones.
 - A current [NVIDIA driver](https://www.nvidia.com/download/index.aspx).
 
 **Host RAM matters here.** The model's ~10.7 GiB n-gram embedding table lives in system RAM
-(`--ple-placement host`), and NInfer reserves another 8 GiB of host RAM on top of that. That is
-about 19 GiB, plus some runtime overhead (my estimate, not measured). On Windows, Docker Desktop
-runs inside WSL2, and WSL2 caps itself at 50% of your Windows RAM by default. On a 64 GB machine
-that is about 31 GiB, which is already enough.
+(`--ple-placement host`). NInfer also pins host RAM for conversation context. Its default is
+8 GiB plus snapshot space (8.56 GiB in a measured run), and the `Makefile` caps it at 2 GiB. That
+is about 13 GiB in total, plus some runtime overhead (my estimate, not measured). On Windows,
+Docker Desktop runs inside WSL2, and WSL2 caps itself at 50% of your Windows RAM by default. On a
+64 GB machine that is about 31 GiB, which is already enough.
 
 If you want more room for the model file's page cache and other containers, I recommend this in
 `%UserProfile%\.wslconfig`:
@@ -145,6 +160,12 @@ What is configured in the `Makefile`:
   surprising ones do not.
 - **The n-gram embedding table in host RAM.** `--ple-placement host` keeps that large table out
   of GPU memory, leaving the VRAM for the model and the cache.
+- **Small host caches (2 GiB and none).** Host context holds conversations evicted from the
+  GPU's context space, so they can be restored without recomputing. At
+  `--host-cache-capacity 2GiB`, long chats evicted under parallel load are re-prefilled instead,
+  and a full 262,144-token chat no longer fits. `--media-cache-capacity 0` means a resent image is
+  preprocessed again. I chose both to save RAM. To restore the defaults, remove the flags or pass
+  `--host-cache-capacity default`; the media cache has no `default` keyword, so remove its flag.
 
 To change any of it, edit the `serve` target in the `Makefile`. Sampling follows NInfer's Qwen4
 preset, since no sampling flags are set; the alternatives are commented at the bottom of the
