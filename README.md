@@ -52,24 +52,26 @@ distro shells close.
 
 ## Running it
 
-```bash
-git clone https://github.com/ZenderX/ninfer-qwen4-35b-a3b-nvfp4
-cd ninfer-qwen4-35b-a3b-nvfp4
+This wrapper is not published on GitHub yet, so there is nothing to clone. Run these commands
+from the folder that holds this `Makefile`:
 
+```bash
 make setup   # downloads the ~32 GiB model — slow, but you only do it once
 make build   # builds the Docker image
 make serve   # starts the server
 ```
 
-`make setup` can be interrupted and re-run; it picks up where it left off and skips the
-download entirely if the model is already there. `make verify` re-checks the downloaded file
-against its checksum.
+`make setup` can be interrupted and re-run; it picks up where it left off. A model that is
+already there is not re-hashed, so a re-run is quick; `make verify` does the full checksum
+check. A download that fails its checksum is deleted and fetched afresh on the next run.
 
 `make serve` creates the `ninfer-net` Docker network on first run, so there is nothing to set
 up by hand.
 
-`make serve` stays running in the terminal. Press Ctrl+C to stop it — the container shuts down
-with it. If one is ever left behind, `make stop` clears it.
+`make serve` needs a terminal that stays open. Started in the background, detached or with its
+input redirected, it stops at once and says that stdin closed. Press Ctrl+C to stop it — the
+container shuts down with it. If Ctrl+C does not stop it, run `make stop` from a second
+terminal; that always works, and it also clears a container that was left behind.
 
 ## Checking it works
 
@@ -137,17 +139,18 @@ What is configured in the `Makefile`:
 - **A compressed memory cache (fp8).** The conversation history is stored at reduced precision
   (`--kv-dtype fp8`), leaving room for very long chats — a 262,144-token context. The linear
   state is kept at full fp32 precision (`--linear-state-dtype fp32`).
-- **Speculative decoding (MTP).** The model drafts 3 tokens ahead (`--spec mtp --draft-tokens 3`)
-  and an optimized proposal head (`--proposal-head optimized`) checks them. Easy guesses get
-  accepted, surprising ones do not.
+- **Speculative decoding (DFlash2).** The model drafts 7 tokens ahead
+  (`--spec dflash2 --draft-tokens 7`) using the full proposal head (`--proposal-head full`) to
+  propose them, and the main model checks them in one pass. Easy guesses get accepted,
+  surprising ones do not.
 - **The n-gram embedding table in host RAM.** `--ple-placement host` keeps that large table out
   of GPU memory, leaving the VRAM for the model and the cache.
 
 To change any of it, edit the `serve` target in the `Makefile`. Sampling follows NInfer's Qwen4
 preset, since no sampling flags are set; the alternatives are commented at the bottom of the
 `Makefile`. Two limits to know if you change it: `--top-k` must be 20 or less, and the engine
-only accepts a repetition penalty of 1 (none). The full flag reference is in
-`ninfer/docs/cli.md`.
+only accepts a repetition penalty of 1 (none). The per-flag table is in
+`ninfer/docs/startup-configuration.md`, and `ninfer/docs/serving.md` covers the server.
 
 ## Credit and licence
 

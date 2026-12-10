@@ -6,8 +6,8 @@ NETWORK := ninfer-net
 BIND_ADDR ?= 127.0.0.1
 
 NINFER_REPO := https://github.com/Neroued/ninfer.git
-# pinned ninfer commit
-NINFER_REF := cbe31803add9fce93f6caab99389356713a5ba00
+# ninfer revision the model card measured
+NINFER_REF := 2e805846161afe47f7eb5a3739f72d3c310d829b
 # must follow NINFER_REF so a command-line NINFER_REF override also changes the tag
 IMAGE := ninfer:$(shell printf '%.8s' '$(NINFER_REF)')
 MODEL_REPO := neroued/Qwen4-35B-A3B-NInfer
@@ -16,6 +16,8 @@ MODEL_FILE := qwen4_35b_a3b.ninfer
 MODEL_REV := 9d2d7d030a6266a15daec5eb447374420c244a95
 MODEL_URL := https://huggingface.co/$(MODEL_REPO)/resolve/$(MODEL_REV)/$(MODEL_FILE)
 MODEL_SHA256 := e9a56be3a40a0976a3cb1a6fe9d9bffcd8da44afcf72d96daeed51f5e1854d85
+# byte size of the pinned revision (X-Linked-Size); lets model skip hashing
+MODEL_SIZE := 34205682944
 
 .PHONY: build serve stop setup clone model verify
 
@@ -35,7 +37,7 @@ serve:
 	@mkdir -p logs
 	@docker rm --force $(CONTAINER) >/dev/null 2>&1 || true
 	@docker network inspect $(NETWORK) >/dev/null 2>&1 || docker network create $(NETWORK)
-# host trap is only a fallback (native Windows make may kill this shell first); the container itself exits when ninfer-serve exits or the attached stdin closes
+# host trap is only a fallback (native Windows make may kill this shell first); closed stdin also stops the container
 	trap 'docker rm --force $(CONTAINER) >/dev/null 2>&1; echo "Stopped $(CONTAINER)."' EXIT; \
 	trap 'exit 130' INT TERM; \
 	MSYS_NO_PATHCONV=1 docker run --rm \
@@ -47,13 +49,14 @@ serve:
 		--interactive \
 		--gpus '"device=0"' \
 		--publish $(BIND_ADDR):8080:8080 \
-		--volume "$(PWD)/models:/models:ro" \
-		--volume "$(PWD)/logs:/logs" \
+		--volume "$(CURDIR)/models:/models:ro" \
+		--volume "$(CURDIR)/logs:/logs" \
 		$(IMAGE) \
 		bash -c 'set -o pipefail; trap : INT TERM; exec 3<&0; \
 			{ ninfer-serve "$$@" $(if $(NINFER_API_KEY),--api-key "$$NINFER_API_KEY") 2>&1 | tee -a /logs/serve.log; } & \
 			cat <&3 >/dev/null 3<&- & wd=$$!; exec 3<&-; \
-			wait -n -p done; st=$$?; [ "$$done" = "$$wd" ] && st=143; \
+			wait -n -p done; st=$$?; \
+				if [ "$$done" = "$$wd" ]; then st=143; echo "stdin closed, stopping the server: make serve needs a terminal kept open" >&2; fi; \
 			kill 0 2>/dev/null; wait; exit $$st' _ \
 		/$(MODEL) \
 		--model-id qwen4-35b-a3b-nvfp4 \
@@ -70,7 +73,7 @@ serve:
 		--memory-headroom 512MiB \
 		--prefill-chunk 4096 \
 		--cuda-graph \
-		--spec mtp --draft-tokens 3 --proposal-head optimized \
+		--spec dflash2 --draft-tokens 7 --proposal-head full \
 		--preserve-thinking \
 		--vision \
 		--vision-memory-budget 1GiB
@@ -83,22 +86,27 @@ stop:
 	fi
 
 clone:
-	@test -d ninfer/.git || git clone $(NINFER_REPO) ninfer
+	@test -d ninfer/.git || git clone -c core.autocrlf=false $(NINFER_REPO) ninfer
 	@git -C ninfer cat-file -e $(NINFER_REF)^{commit} 2>/dev/null || git -C ninfer fetch --quiet origin
 	@git -C ninfer checkout --quiet --detach $(NINFER_REF)
 	@echo "ninfer at $(NINFER_REF)."
 
 model:
 	@mkdir -p models
-	@if test -f "$(MODEL)" && echo "$(MODEL_SHA256)  $(MODEL)" | sha256sum --check --status; then \
-		echo "$(MODEL) already present and verified."; \
+	@if test -f "$(MODEL)" && [ "$$(wc -c < "$(MODEL)")" -eq $(MODEL_SIZE) ]; then \
+		echo "$(MODEL) already present; run make verify to re-check its checksum."; \
 	else \
-		echo "Downloading $(MODEL_FILE) (~32 GiB, resumable)..."; \
-		curl -L --fail --retry 3 -C - -o "$(MODEL).part" "$(MODEL_URL)" && \
+		part=0; \
+		test -f "$(MODEL).part" && part=$$(wc -c < "$(MODEL).part"); \
+		if [ "$$part" -lt $(MODEL_SIZE) ]; then \
+			echo "Downloading $(MODEL_FILE) (~32 GiB, resumable)..."; \
+			curl -L --fail --retry 3 -C - -o "$(MODEL).part" "$(MODEL_URL)" || exit 1; \
+		fi; \
 		if echo "$(MODEL_SHA256)  $(MODEL).part" | sha256sum --check --status; then \
 			mv "$(MODEL).part" "$(MODEL)" && echo "Downloaded and verified $(MODEL)."; \
 		else \
-			echo "Checksum mismatch; leaving $(MODEL).part in place for inspection."; \
+			rm -f "$(MODEL).part"; \
+			echo "Checksum mismatch; removed $(MODEL).part, the next run downloads afresh."; \
 			exit 1; \
 		fi; \
 	fi
@@ -112,7 +120,8 @@ verify:
 		exit 1; \
 	fi
 
-# Sampling flags are omitted above: Qwen4-35B-A3B applies its own preset (ninfer docs/cli.md).
+# Sampling flags are omitted above: Qwen4-35B-A3B applies its own preset
+# (ninfer docs/cli.md preset table, docs/serving.md).
 # To override, add the flags to the serve command.
 #
 # 1. Qwen4 thinking preset (default when thinking is on)
