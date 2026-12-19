@@ -6,8 +6,8 @@ NETWORK := ninfer-net
 BIND_ADDR ?= 127.0.0.1
 
 NINFER_REPO := https://github.com/Neroued/ninfer.git
-# ninfer revision the model card measured
-NINFER_REF := 2e805846161afe47f7eb5a3739f72d3c310d829b
+# first documented ninfer revision with --ngram-table
+NINFER_REF := 06013e643f84b02ed73b3b01a21ff26dfb3aa224
 # must follow NINFER_REF so a command-line NINFER_REF override also changes the tag
 IMAGE := ninfer:$(shell printf '%.8s' '$(NINFER_REF)')
 MODEL_REPO := neroued/Qwen4-35B-A3B-NInfer
@@ -18,6 +18,13 @@ MODEL_URL := https://huggingface.co/$(MODEL_REPO)/resolve/$(MODEL_REV)/$(MODEL_F
 MODEL_SHA256 := e9a56be3a40a0976a3cb1a6fe9d9bffcd8da44afcf72d96daeed51f5e1854d85
 # byte size of the pinned revision (X-Linked-Size); lets model skip hashing
 MODEL_SIZE := 34205682944
+# Q8 n-gram table; absent at MODEL_REV, so it has its own revision pin
+NGRAM := models/qwen4_35b_a3b.ngram-q8.c2c71ee.ninfer
+NGRAM_FILE := qwen4_35b_a3b.ngram-q8.ninfer
+NGRAM_REV := c2c71ee14785204f649d88cf44e292bbbc1ed898
+NGRAM_URL := https://huggingface.co/$(MODEL_REPO)/resolve/$(NGRAM_REV)/$(NGRAM_FILE)
+NGRAM_SHA256 := 46c9db85cbe3f15b381b880f2442470248b9c57f8ae8e737903db635622276ac
+NGRAM_SIZE := 21846065152
 
 .PHONY: build serve stop setup clone model verify
 
@@ -34,6 +41,7 @@ serve:
 		exit 1; \
 	fi
 	@test -f "$(MODEL)" || { echo "Missing $(MODEL) - download it first."; exit 1; }
+	@test -f "$(NGRAM)" || { echo "Missing $(NGRAM) - download it first."; exit 1; }
 	@mkdir -p logs
 	@docker rm --force $(CONTAINER) >/dev/null 2>&1 || true
 	@docker network inspect $(NETWORK) >/dev/null 2>&1 || docker network create $(NETWORK)
@@ -59,6 +67,7 @@ serve:
 				if [ "$$done" = "$$wd" ]; then st=143; echo "stdin closed, stopping the server: make serve needs a terminal kept open" >&2; fi; \
 			kill 0 2>/dev/null; wait; exit $$st' _ \
 		/$(MODEL) \
+		--ngram-table /$(NGRAM) \
 		--model-id qwen4-35b-a3b-nvfp4 \
 		--host 0.0.0.0 \
 		--max-context 262144 \
@@ -70,8 +79,8 @@ serve:
 		--kv-dtype fp8 \
 		--linear-state-dtype fp32 \
 		--ple-placement host \
-		--memory-headroom 512MiB \
-		--host-cache-capacity 2GiB \
+		--memory-headroom 1GiB \
+		--host-cache-capacity 8GiB \
 		--prefill-chunk 4096 \
 		--cuda-graph \
 		--spec dflash2 --draft-tokens 7 --proposal-head full \
@@ -93,34 +102,48 @@ clone:
 	@git -C ninfer checkout --quiet --detach $(NINFER_REF)
 	@echo "ninfer at $(NINFER_REF)."
 
+# $(1) local file, $(2) url, $(3) pinned byte size, $(4) sha256, $(5) size label
+define fetch
+if test -f "$(1)" && [ "$$(wc -c < "$(1)")" -eq $(3) ]; then \
+	echo "$(1) already present; run make verify to re-check its checksum."; \
+else \
+	part=0; \
+	test -f "$(1).part" && part=$$(wc -c < "$(1).part"); \
+	if [ "$$part" -lt $(3) ]; then \
+		echo "Downloading $(notdir $(2)) (~$(5), resumable)..."; \
+		curl -L --fail --retry 3 -C - -o "$(1).part" "$(2)" || exit 1; \
+	fi; \
+	if echo "$(4)  $(1).part" | sha256sum --check --status; then \
+		mv "$(1).part" "$(1)" && echo "Downloaded and verified $(1)."; \
+	else \
+		rm -f "$(1).part"; \
+		echo "Checksum mismatch; removed $(1).part, the next run downloads afresh."; \
+		exit 1; \
+	fi; \
+fi
+endef
+
+# $(1) local file, $(2) sha256; a subshell so its exit does not end the recipe
+define check
+( test -f "$(1)" || { echo "Missing $(1) - run make model."; exit 1; }; \
+if echo "$(2)  $(1)" | sha256sum --check --status; then \
+	echo "$(1) checksum OK."; \
+else \
+	echo "$(1) checksum MISMATCH (expected $(2))."; \
+	exit 1; \
+fi )
+endef
+
 model:
 	@mkdir -p models
-	@if test -f "$(MODEL)" && [ "$$(wc -c < "$(MODEL)")" -eq $(MODEL_SIZE) ]; then \
-		echo "$(MODEL) already present; run make verify to re-check its checksum."; \
-	else \
-		part=0; \
-		test -f "$(MODEL).part" && part=$$(wc -c < "$(MODEL).part"); \
-		if [ "$$part" -lt $(MODEL_SIZE) ]; then \
-			echo "Downloading $(MODEL_FILE) (~32 GiB, resumable)..."; \
-			curl -L --fail --retry 3 -C - -o "$(MODEL).part" "$(MODEL_URL)" || exit 1; \
-		fi; \
-		if echo "$(MODEL_SHA256)  $(MODEL).part" | sha256sum --check --status; then \
-			mv "$(MODEL).part" "$(MODEL)" && echo "Downloaded and verified $(MODEL)."; \
-		else \
-			rm -f "$(MODEL).part"; \
-			echo "Checksum mismatch; removed $(MODEL).part, the next run downloads afresh."; \
-			exit 1; \
-		fi; \
-	fi
+	@$(call fetch,$(MODEL),$(MODEL_URL),$(MODEL_SIZE),$(MODEL_SHA256),32 GiB)
+	@$(call fetch,$(NGRAM),$(NGRAM_URL),$(NGRAM_SIZE),$(NGRAM_SHA256),20.3 GiB)
 
 verify:
-	@test -f "$(MODEL)" || { echo "Missing $(MODEL) - run make model."; exit 1; }
-	@if echo "$(MODEL_SHA256)  $(MODEL)" | sha256sum --check --status; then \
-		echo "$(MODEL) checksum OK."; \
-	else \
-		echo "$(MODEL) checksum MISMATCH (expected $(MODEL_SHA256))."; \
-		exit 1; \
-	fi
+	@rc=0; \
+	$(call check,$(MODEL),$(MODEL_SHA256)) || rc=1; \
+	$(call check,$(NGRAM),$(NGRAM_SHA256)) || rc=1; \
+	exit $$rc
 
 # Sampling flags are omitted above: Qwen4-35B-A3B applies its own preset
 # (ninfer docs/cli.md preset table, docs/serving.md).

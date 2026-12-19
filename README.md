@@ -10,8 +10,22 @@ Everything runs in Docker, so you are not installing a compiler or CUDA on your 
 
 ## Speed
 
-Around **105 tokens/sec** when it generates, and I saw no clear slowdown as the conversation
-grew to about 58K tokens. Reading your prompt and answering follow-ups is quick too:
+Measured with the `Makefile` as it is in this repo: the Q8 n-gram table, an 8 GiB host context
+cache and `memory=48GB` for WSL (see below). One request in December 2026 on my RTX 5090, a
+10,342-token prompt:
+
+| What | Result |
+|---|---|
+| Reading the prompt | ~36,500 tok/s, first token after 544 ms |
+| Generating | 443.6 tok/s, over only 74 tokens |
+
+That is a single short answer, not a benchmark, so treat 443.6 tok/s as a rough sense of speed
+and not a typical figure. The server was ready about 3 minutes 45 seconds after `make serve`.
+
+An earlier, longer measurement used a different setup: the built-in n-gram table, an older
+NInfer revision and a 2 GiB host context cache. It was one real coding session with
+[pi](https://pi.dev), 14 requests one at a time, thinking on (`xhigh`), 13 tools, prompts
+growing from 9K to 58K tokens:
 
 | What | Result |
 |---|---|
@@ -20,18 +34,19 @@ grew to about 58K tokens. Reading your prompt and answering follow-ups is quick 
 | Follow-up turns (68–99.8% of the prompt already cached) | first token after 0.1–0.6 s |
 | Draft tokens accepted by speculative decoding | ~31% (23–45% per request) |
 
-This is one real session, not a benchmark. I ran [pi](https://pi.dev) as a coding agent
-against `make serve` on my RTX 5090 in December 2026: 14 requests, one at a time, thinking on
-(`xhigh`), 13 tools, prompts growing from 9K to 58K tokens, with the `Makefile` settings as they
-are in this repo. The numbers come from the server's own `req#N done` log lines (`make serve`
-keeps them in `logs/serve.log`, which is not part of this repository). Parallel requests, other
-tasks and other prompts will give different numbers.
+I saw no clear slowdown as that conversation grew to about 58K tokens. The two measurements are
+not comparable: different setup, and a 74-token answer is far shorter than a long coding
+session. I have not measured whether the Q8 table changes speed. The numbers come from the
+server's own `req#N done` log lines (`make serve` keeps them in `logs/serve.log`, which is not
+part of this repository). Parallel requests, other tasks and other prompts will give different
+numbers.
 
 ## What you need
 
 - **An RTX 5090.** This is the one hard requirement — the engine is compiled for that chip only
   and will not build on anything else.
-- **~37 GB of free disk** — ~32 GiB for the model, ~5 GB for the Docker image.
+- **~61 GB of free disk** — ~32 GiB for the model, ~20.3 GiB for the Q8 n-gram table, ~5 GB
+  for the Docker image.
 - **Docker** — [Docker Desktop](https://docs.docker.com/desktop/install/windows-install/) on
   Windows, or [Docker Engine](https://docs.docker.com/engine/install/) plus the
   [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html)
@@ -40,26 +55,47 @@ tasks and other prompts will give different numbers.
   `make`. Run the commands below in its Git Bash terminal, not PowerShell.
 - A current [NVIDIA driver](https://www.nvidia.com/download/index.aspx).
 
-**Host RAM matters here.** The model's ~10.7 GiB n-gram embedding table lives in system RAM
-(`--ple-placement host`). NInfer also pins host RAM for conversation context. Its default is
-8 GiB plus snapshot space (8.56 GiB in a measured run), and the `Makefile` caps it at 2 GiB. That
-is about 13 GiB in total, plus some runtime overhead (my estimate, not measured). On Windows,
-Docker Desktop runs inside WSL2, and WSL2 caps itself at 50% of your Windows RAM by default. On a
-64 GB machine that is about 31 GiB, which is already enough.
+**Host RAM matters here.** The Q8 n-gram table (~20.3 GiB) lives in system RAM
+(`--ple-placement host`), and NInfer pins more host RAM for conversation context: 8 GiB here
+(`--host-cache-capacity 8GiB`). Its startup check wants the table, that cache, about 6 GiB of
+other host memory by the end of loading (calculated from the runs) and an 8 GiB reserve to be
+free. On Windows, Docker Desktop runs inside WSL2 and WSL2 caps itself at 50% of your Windows
+RAM by default, which is about 31 GiB on a 64 GB machine. That is not enough.
 
-If you want more room for the model file's page cache and other containers, I recommend this in
-`%UserProfile%\.wslconfig`:
+How much you need, for the table plus the 8 GiB cache:
+
+- `memory=40GB` fails. Measured: `make serve` stops with "PLE Host RAM budget is insufficient".
+- About `memory=45GB` is the least that should work. That is calculated from the measurements,
+  not tested, and leaves no margin.
+- `memory=48GB` works. Measured: the server was ready, docker stats showed 32.59 GiB used of
+  47.04 GiB, 13.1 GiB was still available inside WSL and swap was not used. Windows still had
+  10.8 GiB free of 63.4 GiB.
+
+With a 2 GiB host cache instead, `memory=40GB` starts (measured), with about 1 GiB to spare
+(calculated). That is the trade if 48GB is too much for your machine; the cache setting is in the
+`Makefile`.
+
+I recommend this in `%UserProfile%\.wslconfig`:
 
 ```ini
 [wsl2]
-memory=40GB
+memory=48GB
 swap=32GB
 ```
 
-That leaves about 23 GiB for Windows on a 64 GB machine. Do not set `memory=` below the default:
-`memory=24GB`, for example, would lower the cap rather than raise it. `swap=32GB` is disk-backed
-and independent of `memory=`, so keep it as it is. For other RAM sizes, aim for about 60% of
-your RAM and never under about 28GB.
+That leaves about 16 GiB for Windows on a 64 GB machine. Do not set `memory=` below the
+default: `memory=24GB`, for example, would lower the cap rather than raise it. `swap=32GB` is
+disk-backed and independent of `memory=`, so keep it as it is. For other RAM sizes, use the
+figures above rather than a percentage: about 45GB at least for the 8 GiB cache (calculated),
+and each GiB less of host cache lowers that by about 1 GiB (also calculated).
+
+`memory=` is a limit, not a reservation. WSL takes memory from Windows as the server needs it,
+and I measured about 36 GiB used by the VM while serving. While the server runs, the memory it
+pins is not given back. When you stop it with `make stop` or Ctrl+C, that memory is freed at
+once inside WSL, and WSL's default `autoMemoryReclaim=dropCache` returns the page cache (the
+model file it read) to Windows. In a run with `memory=40GB`, the
+WSL VM went from 26.7 GiB right after stopping to 2.7 GiB about 5 minutes later. You do not
+need to change any setting for this.
 
 To apply it, quit Docker Desktop and run `wsl --shutdown` in PowerShell. That stops every WSL
 distro and every running container. WSL also restarts on its own about 8 seconds after all
@@ -71,14 +107,16 @@ This wrapper is not published on GitHub yet, so there is nothing to clone. Run t
 from the folder that holds this `Makefile`:
 
 ```bash
-make setup   # downloads the ~32 GiB model — slow, but you only do it once
+make setup   # downloads the ~32 GiB model and the ~20.3 GiB Q8 n-gram table — slow, but you only do it once
 make build   # builds the Docker image
 make serve   # starts the server
 ```
 
-`make setup` can be interrupted and re-run; it picks up where it left off. A model that is
-already there is not re-hashed, so a re-run is quick; `make verify` does the full checksum
-check. A download that fails its checksum is deleted and fetched afresh on the next run.
+`make setup` can be interrupted and re-run; it picks up where it left off. A file that is
+already there is not re-hashed, so a re-run is quick, and an existing model file is not
+downloaded again. `make verify` does the full checksum check of both files. A download that fails
+its checksum is deleted and fetched afresh on the next run. `make serve` refuses to start if
+either file is missing.
 
 `make serve` creates the `ninfer-net` Docker network on first run, so there is nothing to set
 up by hand.
@@ -160,12 +198,22 @@ What is configured in the `Makefile`:
   surprising ones do not.
 - **The n-gram embedding table in host RAM.** `--ple-placement host` keeps that large table out
   of GPU memory, leaving the VRAM for the model and the cache.
-- **Small host caches (2 GiB and none).** Host context holds conversations evicted from the
-  GPU's context space, so they can be restored without recomputing. At
-  `--host-cache-capacity 2GiB`, long chats evicted under parallel load are re-prefilled instead,
-  and a full 262,144-token chat no longer fits. `--media-cache-capacity 0` means a resent image is
-  preprocessed again. I chose both to save RAM. To restore the defaults, remove the flags or pass
-  `--host-cache-capacity default`; the media cache has no `default` keyword, so remove its flag.
+- **A Q8 n-gram table.** `--ngram-table` loads the 8-bit table from the model repository in
+  place of the one built into the model file, which is smaller but stored at lower precision.
+  The model card reports under 0.1% perplexity difference and says most users can keep the
+  built-in table. Averages like that can hide differences on rare tokens, so I use Q8 anyway. The cost
+  is a ~20.3 GiB download and ~20.3 GiB of host RAM, roughly double the built-in table's
+  ~10.7 GiB. To go back, delete the `--ngram-table` line and the `test -f "$(NGRAM)"` line from
+  the `serve` target in the `Makefile`; you can then also remove the `NGRAM` lines from `model`
+  and `verify` so they stop fetching and checking the Q8 file. The memory figures above then
+  drop by roughly 10 GiB (my estimate, not measured).
+- **An 8 GiB host context cache.** Host context holds conversations evicted from the GPU's
+  context space, so they can be restored without recomputing. `--host-cache-capacity 8GiB` is
+  about NInfer's default (plus snapshot space). `--media-cache-capacity 0` means a resent
+  image is preprocessed again; I chose that to save RAM. To restore its default, remove that
+  flag; it has no `default` keyword. To save RAM on the host cache instead, lower
+  `--host-cache-capacity`; 2GiB works with `memory=40GB`, at the cost that long chats evicted
+  under parallel load are re-prefilled.
 
 To change any of it, edit the `serve` target in the `Makefile`. Sampling follows NInfer's Qwen4
 preset, since no sampling flags are set; the alternatives are commented at the bottom of the
